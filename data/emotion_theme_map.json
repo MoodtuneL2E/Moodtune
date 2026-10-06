@@ -1,0 +1,9 @@
+{
+  "sadness": ["loss", "letting go", "quiet grief", "heartbreak"],
+  "fear": ["uncertainty", "racing thoughts", "reassurance", "anxiety"],
+  "anger": ["frustration", "injustice", "burning out", "being unheard"],
+  "joy": ["gratitude", "lightness", "freedom", "contentment"],
+  "disgust": ["betrayal", "disillusionment", "moving on"],
+  "surprise": ["unexpected change", "new beginnings"],
+  "neutral": ["reflection", "quiet moments", "in-between"]
+}
