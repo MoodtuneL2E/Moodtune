@@ -1,127 +1,83 @@
-
 import os
-import requests
+from typing import Any
+
+import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
-GENIUS_TOKEN = os.getenv("GENIUS_API_KEY_TOKEN")
-LASTFM_API_KEY = os.getenv("LASTFM_API_KEY_TOKEN")
-
-GENIUS_URL = "https://api.genius.com"
-LASTFM_URL = "https://ws.audioscrobbler.com/2.0/"
+GENIUS_API_URL = "https://api.genius.com"
 
 
-def search_genius(song_name):
-    """Search Genius for song metadata."""
-
-    if not GENIUS_TOKEN:
-        raise RuntimeError("Genius token is missing.")
-
-    response = requests.get(
-        f"{GENIUS_URL}/search",
-        headers={
-            "Authorization": f"Bearer {GENIUS_TOKEN}"
-        },
-        params={"q": song_name},
-        timeout=10,
-    )
-
-    response.raise_for_status()
-    data = response.json()
-
-    hits = data.get("response", {}).get("hits", [])
-
-    if not hits:
-        return None
-
-    song = hits[0]["result"]
-
-    return {
-        "source": "Genius",
-        "title": song["title"],
-        "artist": song["primary_artist"]["name"],
-        "url": song["url"],
-    }
+class LyricsServiceError(Exception):
+    """Raised when the Genius service cannot complete a request."""
 
 
-def search_lastfm(song_name):
-    """Find similar tracks using Last.fm."""
+class LyricsService:
+    """Search Genius for songs related to a theme or keyword."""
 
-    if not LASTFM_API_KEY:
-        raise RuntimeError("Last.fm API key is missing.")
+    def __init__(self) -> None:
+        self.access_token = os.getenv("GENIUS_API_KEY_TOKEN")
 
-    response = requests.get(
-        LASTFM_URL,
-        params={
-            "method": "track.search",
-            "track": song_name,
-            "api_key": LASTFM_API_KEY,
-            "format": "json",
-            "limit": 5,
-        },
-        timeout=10,
-    )
+        if not self.access_token:
+            raise LyricsServiceError(
+                "GENIUS_ACCESS_TOKEN is missing from your .env file."
+            )
 
-    response.raise_for_status()
-    data = response.json()
+    def search_songs(
+        self,
+        keyword: str,
+        limit: int = 10,
+    ) -> list[dict[str, str]]:
+        """Return songs matching a search keyword."""
 
-    if "error" in data:
-        raise RuntimeError(data.get("message", "Last.fm API failed"))
+        if not keyword.strip():
+            return []
 
-    tracks = data.get(
-        "results", {}
-    ).get("trackmatches", {}).get("track", [])
+        if limit < 1:
+            raise ValueError("limit must be greater than zero")
 
-    if not tracks:
-        return None
-
-    if isinstance(tracks, dict):
-        tracks = [tracks]
-
-    return {
-        "source": "Last.fm",
-        "tracks": [
-            {
-                "title": track.get("name"),
-                "artist": track.get("artist"),
-                "url": track.get("url"),
-            }
-            for track in tracks
-        ],
-    }
-
-
-def discover_music(song_name):
-    """Try Genius first, then fall back to Last.fm."""
-
-    try:
-        result = search_genius(song_name)
-
-        if result:
-            return result
-
-        print("Genius found no result. Trying Last.fm.")
-
-    except (requests.RequestException, RuntimeError, ValueError) as error:
-        print(f"Genius unavailable: {error}")
-        print("Switching to Last.fm.")
-
-    try:
-        result = search_lastfm(song_name)
-
-        if result:
-            return result
-
-        return {"message": "No matching music found."}
-
-    except (requests.RequestException, RuntimeError, ValueError) as error:
-        return {
-            "message": "Both music services failed.",
-            "error": str(error),
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
         }
 
+        params = {
+            "q": keyword,
+            "per_page": min(limit, 20),
+        }
 
-if __name__ == "__main__":
-    result = discover_music("alternative rock")
-    print(result)
+        try:
+            response = httpx.get(
+                f"{GENIUS_API_URL}/search",
+                headers=headers,
+                params=params,
+                timeout=10.0,
+            )
+            response.raise_for_status()
+
+        except httpx.HTTPError as error:
+            raise LyricsServiceError(
+                f"Genius search failed: {error}"
+            ) from error
+
+        data: dict[str, Any] = response.json()
+        hits = data.get("response", {}).get("hits", [])
+
+        songs: list[dict[str, str]] = []
+
+        for hit in hits:
+            song = hit.get("result", {})
+            artist = song.get("primary_artist", {})
+
+            songs.append(
+                {
+                    "title": song.get("title", ""),
+                    "artist": artist.get("name", ""),
+                    "url": song.get("url", ""),
+                }
+            )
+
+            if len(songs) >= limit:
+                break
+
+        return songs
