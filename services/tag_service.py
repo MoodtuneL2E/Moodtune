@@ -1,4 +1,3 @@
-
 import os
 from typing import Any
 
@@ -8,6 +7,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
+
+# How many songs we ask Last.fm for on each page of the ranking.
+# A "page" is just a slice of the ranking: page 1 is ranks 1-50,
+# page 2 is ranks 51-100, and so on.
+PAGE_SIZE = 50
 
 
 class TagServiceError(Exception):
@@ -22,7 +26,7 @@ class TagService:
 
         if not self.api_key:
             raise TagServiceError(
-                "LASTFM_API_KEY is missing from your .env file."
+                "LASTFM_API_KEY_TOKEN is missing from your .env file."
             )
 
     def _request(self, method: str, **params: Any) -> dict[str, Any]:
@@ -90,11 +94,14 @@ class TagService:
             track=track,
         )
 
-        stats = data.get("track", {}).get("stats", {})
+        # Last.fm puts "listeners" and "playcount" directly inside the
+        # "track" object (there is no "stats" section), and both numbers
+        # arrive as strings, so int() turns them into real numbers.
+        track_data = data.get("track", {})
 
         return {
-            "listeners": int(stats.get("listeners", 0)),
-            "scrobbles": int(stats.get("playcount", 0)),
+            "listeners": int(track_data.get("listeners", 0)),
+            "scrobbles": int(track_data.get("playcount", 0)),
         }
 
     @staticmethod
@@ -114,29 +121,29 @@ class TagService:
 
         return artist, title
 
-    def _meets_popularity_limits(
-        self,
-        artist: str,
-        title: str,
+    # CHANGED: the old versions of these two helpers fetched their own
+    # data from Last.fm. That meant the same song was looked up two or
+    # three times. Now the loop fetches stats and tags ONCE per song, and
+    # these helpers only judge the data they are handed. They make no
+    # requests, so they are fast and easy to test.
+    @staticmethod
+    def _is_uncommon(
+        stats: dict[str, int],
         max_listeners: int,
         max_scrobbles: int,
     ) -> bool:
-        """Return True when a track remains below the popularity thresholds."""
-
-        stats = self._get_track_stats(artist, title)
+        """Return True when a track is below both popularity limits."""
 
         return (
             stats["listeners"] <= max_listeners
             and stats["scrobbles"] <= max_scrobbles
         )
 
-    def _has_mood_tag(self, artist: str, title: str, mood: str) -> bool:
-        """Return True when the track includes the requested mood tag."""
+    @staticmethod
+    def _has_mood_tag(tags: list[str], mood: str) -> bool:
+        """Return True when the mood appears among a track's tags."""
 
-        tags = self.get_track_tags(artist, title)
-        normalized_tags = {tag.casefold() for tag in tags}
-
-        return mood.casefold() in normalized_tags
+        return mood.casefold() in {tag.casefold() for tag in tags}
 
     def get_tracks_by_mood(
         self,
@@ -144,8 +151,16 @@ class TagService:
         limit: int = 20,
         max_listeners: int = 50_000,
         max_scrobbles: int = 200_000,
+        start_page: int = 1,
+        max_pages: int = 10,
+        verbose: bool = False,
     ) -> list[dict[str, Any]]:
-        """Find mood-tagged tracks and retain less-popular ones."""
+        """Find mood-tagged tracks and retain less-popular ones.
+
+        `limit` is how many uncommon songs we WANT back. We read the
+        ranking page by page, starting at `start_page`, until we have
+        that many or we have read `max_pages` pages.
+        """
 
         if not mood.strip():
             return []
@@ -156,47 +171,92 @@ class TagService:
         if max_listeners < 0 or max_scrobbles < 0:
             raise ValueError("Popularity thresholds cannot be negative")
 
-        data = self._request(
-            "tag.getTopTracks",
-            tag=mood,
-            limit=min(limit, 100),
-        )
+        if start_page < 1 or max_pages < 1:
+            raise ValueError("start_page and max_pages must be at least 1")
 
-        tracks = data.get("tracks", {}).get("track", [])
         uncommon_tracks: list[dict[str, Any]] = []
+        page = start_page
+        last_page = start_page + max_pages - 1
 
-        for item in tracks:
-            track_identity = self._extract_track_identity(item)
-            if track_identity is None:
-                continue
-
-            artist, title = track_identity
-            if not self._meets_popularity_limits(
-                artist,
-                title,
-                max_listeners,
-                max_scrobbles,
-            ):
-                continue
-
-            if not self._has_mood_tag(artist, title, mood):
-                continue
-
-            stats = self._get_track_stats(artist, title)
-            tags = self.get_track_tags(artist, title)
-
-            uncommon_tracks.append(
-                {
-                    "title": title,
-                    "artist": artist,
-                    "url": item.get("url", ""),
-                    "listeners": stats["listeners"],
-                    "scrobbles": stats["scrobbles"],
-                    "tags": tags,
-                }
+        # CHANGED: this loop is the main fix. Before, we read only the
+        # top of the ranking (the famous songs), filtered them, and often
+        # ended up with nothing. Now we keep going down the ranking, page
+        # by page, until we have enough uncommon songs.
+        #
+        # The loop has three ways to stop, so it can never run forever:
+        #   1. we found enough songs (len(...) >= limit)
+        #   2. we read the maximum number of pages (page > last_page)
+        #   3. Last.fm has no more songs to give (an empty page)
+        while page <= last_page and len(uncommon_tracks) < limit:
+            data = self._request(
+                "tag.getTopTracks",
+                tag=mood,
+                limit=PAGE_SIZE,
+                page=page,
             )
 
-            if len(uncommon_tracks) >= limit:
-                break
+            tracks = data.get("tracks", {}).get("track", [])
+
+            # Last.fm sometimes sends a single result as a dict instead
+            # of a list. Wrapping it keeps the loop below simple.
+            if isinstance(tracks, dict):
+                tracks = [tracks]
+
+            if not tracks:
+                break  # stop reason 3: we have gone past the end
+
+            if verbose:
+                print(f"Page {page}: checking {len(tracks)} songs")
+
+            for item in tracks:
+                track_identity = self._extract_track_identity(item)
+                if track_identity is None:
+                    continue
+
+                artist, title = track_identity
+
+                # CHANGED: one song that Last.fm cannot look up (for
+                # example "Track not found") must not crash a long run
+                # that checks hundreds of songs. We skip that one song.
+                try:
+                    stats = self._get_track_stats(artist, title)
+
+                    # Cheap check first: if the song is too popular we
+                    # stop here and save the request for its tags.
+                    if not self._is_uncommon(
+                        stats, max_listeners, max_scrobbles
+                    ):
+                        if verbose:
+                            print(
+                                f"  too popular: {title} - {artist} "
+                                f"({stats['listeners']:,} listeners)"
+                            )
+                        continue
+
+                    tags = self.get_track_tags(artist, title)
+
+                except TagServiceError as error:
+                    if verbose:
+                        print(f"  skipped {title} - {artist}: {error}")
+                    continue
+
+                if not self._has_mood_tag(tags, mood):
+                    continue
+
+                uncommon_tracks.append(
+                    {
+                        "title": title,
+                        "artist": artist,
+                        "url": item.get("url", ""),
+                        "listeners": stats["listeners"],
+                        "scrobbles": stats["scrobbles"],
+                        "tags": tags,
+                    }
+                )
+
+                if len(uncommon_tracks) >= limit:
+                    break
+
+            page += 1
 
         return uncommon_tracks
