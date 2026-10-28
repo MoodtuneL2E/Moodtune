@@ -4,6 +4,13 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 
+# CHANGED: tag_service no longer judges popularity itself. It asks
+# PopularityService, so every source follows the SAME rule.
+from services.popularity_service import (
+    PopularityService,
+    PopularityServiceError,
+)
+
 load_dotenv()
 
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
@@ -19,15 +26,26 @@ class TagServiceError(Exception):
 
 
 class TagService:
-    """Discover mood-related music and filter less-popular tracks."""
+    """Find songs that listeners tagged with a mood.
 
-    def __init__(self) -> None:
+    This class FINDS songs. Whether a song is uncommon is decided by
+    PopularityService, which owns the listener and scrobble limits.
+    """
+
+    def __init__(self, popularity: PopularityService | None = None) -> None:
         self.api_key = os.getenv("LASTFM_API_KEY_TOKEN")
 
         if not self.api_key:
             raise TagServiceError(
                 "LASTFM_API_KEY_TOKEN is missing from your .env file."
             )
+
+        # CHANGED: the popularity service is handed in, or created here
+        # if none was given. Passing one in lets a test (or a later,
+        # stricter setting) swap the rule without editing this file.
+        self.popularity = (
+            popularity if popularity is not None else PopularityService()
+        )
 
     def _request(self, method: str, **params: Any) -> dict[str, Any]:
         """Send a request to Last.fm and return its JSON response."""
@@ -81,29 +99,6 @@ class TagService:
             if tag.get("name")
         ]
 
-    def _get_track_stats(
-        self,
-        artist: str,
-        track: str,
-    ) -> dict[str, int]:
-        """Return listener and scrobble counts for one track."""
-
-        data = self._request(
-            "track.getInfo",
-            artist=artist,
-            track=track,
-        )
-
-        # Last.fm puts "listeners" and "playcount" directly inside the
-        # "track" object (there is no "stats" section), and both numbers
-        # arrive as strings, so int() turns them into real numbers.
-        track_data = data.get("track", {})
-
-        return {
-            "listeners": int(track_data.get("listeners", 0)),
-            "scrobbles": int(track_data.get("playcount", 0)),
-        }
-
     @staticmethod
     def _extract_track_identity(item: dict[str, Any]) -> tuple[str, str] | None:
         """Return the artist and title for a track item if valid."""
@@ -121,45 +116,27 @@ class TagService:
 
         return artist, title
 
-    # CHANGED: the old versions of these two helpers fetched their own
-    # data from Last.fm. That meant the same song was looked up two or
-    # three times. Now the loop fetches stats and tags ONCE per song, and
-    # these helpers only judge the data they are handed. They make no
-    # requests, so they are fast and easy to test.
-    @staticmethod
-    def _is_uncommon(
-        stats: dict[str, int],
-        max_listeners: int,
-        max_scrobbles: int,
-    ) -> bool:
-        """Return True when a track is below both popularity limits."""
-
-        return (
-            stats["listeners"] <= max_listeners
-            and stats["scrobbles"] <= max_scrobbles
-        )
-
-    @staticmethod
-    def _has_mood_tag(tags: list[str], mood: str) -> bool:
-        """Return True when the mood appears among a track's tags."""
-
-        return mood.casefold() in {tag.casefold() for tag in tags}
+    # CHANGED: _get_track_stats and _is_uncommon used to live here. They
+    # are gone. This file kept its own copy of the popularity logic, and
+    # that copy had drifted from PopularityService: it turned missing
+    # data into 0 and ignored curly apostrophes. Now there is one copy.
 
     def get_tracks_by_mood(
         self,
         mood: str,
         limit: int = 20,
-        max_listeners: int = 50_000,
-        max_scrobbles: int = 200_000,
         start_page: int = 1,
         max_pages: int = 10,
         verbose: bool = False,
     ) -> list[dict[str, Any]]:
-        """Find mood-tagged tracks and retain less-popular ones.
+        """Find mood-tagged tracks and keep only the uncommon ones.
 
         `limit` is how many uncommon songs we WANT back. We read the
         ranking page by page, starting at `start_page`, until we have
         that many or we have read `max_pages` pages.
+
+        What counts as "uncommon" is NOT decided here. It is decided by
+        the PopularityService this class was given.
         """
 
         if not mood.strip():
@@ -168,9 +145,6 @@ class TagService:
         if limit < 1:
             raise ValueError("limit must be greater than zero")
 
-        if max_listeners < 0 or max_scrobbles < 0:
-            raise ValueError("Popularity thresholds cannot be negative")
-
         if start_page < 1 or max_pages < 1:
             raise ValueError("start_page and max_pages must be at least 1")
 
@@ -178,12 +152,8 @@ class TagService:
         page = start_page
         last_page = start_page + max_pages - 1
 
-        # CHANGED: this loop is the main fix. Before, we read only the
-        # top of the ranking (the famous songs), filtered them, and often
-        # ended up with nothing. Now we keep going down the ranking, page
-        # by page, until we have enough uncommon songs.
-        #
-        # The loop has three ways to stop, so it can never run forever:
+        # The loop stops for one of three reasons, so it can never run
+        # forever:
         #   1. we found enough songs (len(...) >= limit)
         #   2. we read the maximum number of pages (page > last_page)
         #   3. Last.fm has no more songs to give (an empty page)
@@ -215,33 +185,49 @@ class TagService:
 
                 artist, title = track_identity
 
-                # CHANGED: one song that Last.fm cannot look up (for
-                # example "Track not found") must not crash a long run
-                # that checks hundreds of songs. We skip that one song.
+                # One song that cannot be looked up must not crash a long
+                # run that checks hundreds of songs. We skip that song.
                 try:
-                    stats = self._get_track_stats(artist, title)
+                    # CHANGED: ask PopularityService instead of doing
+                    # the lookup here.
+                    stats = self.popularity.get_stats(artist, title)
+
+                    # None means "Last.fm does not know this song". We
+                    # cannot promise it is uncommon, so we drop it.
+                    if stats is None:
+                        if verbose:
+                            print(f"  unknown to Last.fm: {title} - {artist}")
+                        continue
 
                     # Cheap check first: if the song is too popular we
                     # stop here and save the request for its tags.
-                    if not self._is_uncommon(
-                        stats, max_listeners, max_scrobbles
-                    ):
+                    if not self.popularity.is_uncommon(stats):
                         if verbose:
                             print(
                                 f"  too popular: {title} - {artist} "
-                                f"({stats['listeners']:,} listeners)"
+                                f"({stats['listeners']:,} listeners, "
+                                f"{stats['scrobbles']:,} scrobbles)"
                             )
                         continue
 
                     tags = self.get_track_tags(artist, title)
 
-                except TagServiceError as error:
+                except (PopularityServiceError, TagServiceError) as error:
                     if verbose:
                         print(f"  skipped {title} - {artist}: {error}")
                     continue
 
-                if not self._has_mood_tag(tags, mood):
-                    continue
+                # There is no "does it have the mood tag?" re-check. The
+                # song came from tag.getTopTracks for this mood, so
+                # Last.fm already says it has the tag. Very obscure
+                # songs often have an empty tag list, and an empty list
+                # means "no data", not "wrong mood".
+
+                if verbose:
+                    print(
+                        f"  KEPT: {title} - {artist} "
+                        f"({stats['listeners']:,} listeners)"
+                    )
 
                 uncommon_tracks.append(
                     {
