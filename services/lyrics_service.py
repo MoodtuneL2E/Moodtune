@@ -51,7 +51,7 @@ class LyricsService:
             "Authorization": f"Bearer {self.access_token}",
         }
 
-        params = {
+        params: dict[str, str | int] = {
             "q": keyword,
             "per_page": min(limit, 20),
         }

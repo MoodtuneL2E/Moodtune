@@ -19,9 +19,10 @@ def main() -> None:
     # Search Last.fm for less-popular melancholy tracks.
     tracks = tag_service.get_tracks_by_mood(
         mood="melancholy",
-        limit=5,
-        max_listeners=50_000,
-        max_scrobbles=200_000,
+        limit=20,
+        start_page=1,
+        max_pages=10,
+        verbose=True,
     )
 
     print("\nUncommon melancholy tracks:")
