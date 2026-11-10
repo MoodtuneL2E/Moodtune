@@ -237,6 +237,7 @@ class TagService:
                         "listeners": stats["listeners"],
                         "scrobbles": stats["scrobbles"],
                         "tags": tags,
+                        "found_under": mood,
                     }
                 )
 
